@@ -37,8 +37,51 @@ Options:
 	--version      Show gzdev's version.
 
 Commands/Plugins:
-	ign-docker-env Launch docker environments ready for Ignition development
-        repository     Enable/Disable gazebo repositories.
+	filter-build-and-test  Decide whether a change needs to be built and tested
+	ign-docker-env         Launch docker environments ready for Ignition development
+        repository             Enable/Disable gazebo repositories.
+```
+
+## filter-build-and-test
+Decide whether a change needs to be built and tested. This first version
+answers one question: does the change touch any file that needs a build and
+tests? CI uses it to end pull request jobs early, before building, when every
+changed file matches the ignore patterns in
+[`plugins/config/filter-build-and-test.patterns`](plugins/config/filter-build-and-test.patterns).
+
+It needs only `git` and Python 3.10 or newer: gzdev's `requirements.txt` does not
+have to be installed.
+
+```
+gzdev filter-build-and-test [--build-platform=none]
+                            [--build-system=(cmake|bazel)]
+                            [--return-if-none=N]
+                            [--base=REF] [--head=REF]
+                            [--repo-path=DIR]
+```
+
+* `--build-platform` (default `none`): where the command runs. It selects
+  which patterns apply. `none` needs `--base`.
+* `--build-system` (default `cmake`): selects the patterns of that build system.
+* `--return-if-none=N`: exit code (3 to 125) when no build or tests are needed.
+* `--base`, `--head`: compare `--head` (default `HEAD`) with its merge base
+  with `--base`. Without `--head`, uncommitted and untracked files count too.
+* `--repo-path` (default `.`): the repository to check, or any directory in it.
+
+Exit codes: `0` the command ran and found a file that needs a build and tests,
+no changed files, or no `--return-if-none`; `N` the change needs neither; `1`
+the command could not decide; `2` invalid arguments. Logs go to stderr; stdout
+is kept for the results of later versions.
+
+The header of the pattern file describes its format.
+
+### Example
+
+Check the changes of the current branch, including uncommitted ones, against
+`main`:
+
+```
+python3 gzdev.py filter-build-and-test --base=main --return-if-none=99
 ```
 
 ## ign-docker-env
