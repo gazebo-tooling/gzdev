@@ -148,8 +148,12 @@ def split_nul(output):
 
 def diff_paths(repo_path, *revisions):
     """Paths changed between revisions; one revision means the working tree."""
-    return split_nul(git(repo_path, 'diff', '--name-only', '--no-renames',
-                         '-z', *revisions))
+    # Paths from the top even with diff.relative, submodule bumps even when
+    # the config ignores them, and '--' so a revision named like a file is not
+    # ambiguous
+    return split_nul(git(repo_path, '-c', 'diff.relative=false', 'diff',
+                         '--name-only', '--no-renames',
+                         '--ignore-submodules=none', '-z', *revisions, '--'))
 
 
 def merge_base(repo_path, first, second):
@@ -174,7 +178,8 @@ def working_tree_changes(repo_path, base):
     paths = diff_paths(repo_path, merge_base(repo_path, base, 'HEAD'))
     untracked = split_nul(git(repo_path, 'ls-files', '--others',
                               '--exclude-standard', '-z'))
-    return paths + [path for path in untracked if path not in paths]
+    # git rm --cached lists a path both as deleted and as untracked
+    return list(dict.fromkeys(paths + untracked))
 
 
 def explicit_changes(repo_path, base, head):
