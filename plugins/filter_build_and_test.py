@@ -28,7 +28,8 @@ a change needs neither a build nor tests when every file it touches matches the
 patterns in plugins/config/filter-build-and-test.patterns.
 
 Exit codes:
-        0       the tool ran fine, the change needs a build and tests
+        0       the tool ran fine and found a file that needs a build and
+                tests, no changed files, or no --return-if-none
         N       the tool ran fine, the change needs neither (--return-if-none)
         1       the tool could not decide (git, pattern file)
         2       bad arguments
@@ -168,7 +169,8 @@ def merge_base(repo_path, first, second):
     except FilterBuildAndTestError as ex:
         reason = str(ex)
         # merge-base fails without a message when the commits share no
-        # history, which is what a clone too shallow to reach it looks like
+        # history, which is what a clone too shallow to reach it looks like.
+        # Any failure in a shallow clone gets the hint, after git's message.
         shallow = git(repo_path, 'rev-parse', '--is-shallow-repository')
         if shallow.strip() == 'true':
             reason += '; the clone is shallow, fetch more history'
