@@ -367,8 +367,8 @@ class TestChangeDetection(TempDirTest):
         repo.git('mv', 'src/old.cc', 'Migration.md')
         head = repo.commit('B', {})
         self.assertEqual(
-            sorted(filter_build_and_test.explicit_changes('jenkins', repo.path,
-                                                          base, head)),
+            sorted(filter_build_and_test.explicit_changes(repo.path, base,
+                                                          head)),
             ['Migration.md', 'src/old.cc'])
 
     def test_unusual_paths_are_returned_verbatim(self):
@@ -376,8 +376,7 @@ class TestChangeDetection(TempDirTest):
         base = repo.commit('A', {'README.md': 'a\n'})
         head = repo.commit('B', {'docs/ñandú file.md': 'b\n'})
         self.assertEqual(
-            filter_build_and_test.explicit_changes('none', repo.path, base,
-                                                   head),
+            filter_build_and_test.explicit_changes(repo.path, base, head),
             ['docs/ñandú file.md'])
 
     def test_a_subdirectory_checks_the_whole_repository(self):
@@ -392,7 +391,7 @@ class TestChangeDetection(TempDirTest):
         repo.write('src/new.cc', 'untracked\n')
         self.assertEqual(
             sorted(filter_build_and_test.explicit_changes(
-                'none', os.path.join(repo.path, 'docs'), 'main', None)),
+                os.path.join(repo.path, 'docs'), 'main', None)),
             ['docs/README.md', 'src/a.cc', 'src/new.cc'])
 
     def test_a_submodule_bump_counts_even_if_git_config_hides_it(self):
@@ -565,7 +564,6 @@ class TestDecision(TempDirTest):
         self.assertEqual([case.get('name') for case in cases],
                          ['no_build_needed'])
         skipped = cases[0].find('skipped')
-        self.assertIsNotNone(skipped)
         assert skipped is not None
         self.assertTrue(skipped.get('message', '').startswith(
             'No build or tests needed'))

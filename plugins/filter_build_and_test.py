@@ -199,15 +199,13 @@ def working_tree_changes(repo_path, base):
     return list(dict.fromkeys(paths + untracked))
 
 
-def explicit_changes(platform, repo_path, base, head):
+def explicit_changes(repo_path, base, head):
     # From a subdirectory, ls-files --others (and diff with diff.relative)
     # would list paths relative to it and miss the files outside it
     top = git(repo_path, 'rev-parse', '--show-toplevel').rstrip('\n')
     if head:
         return diff_paths(top, merge_base(top, base, head), head)
-    if platform == 'none':
-        return working_tree_changes(top, base)
-    return diff_paths(top, merge_base(top, base, 'HEAD'), 'HEAD')
+    return working_tree_changes(top, base)
 
 
 def jenkins_changes(repo_path, env):
@@ -222,10 +220,12 @@ def jenkins_changes(repo_path, env):
 
 
 def changed_files(args, env):
-    """Return the changed paths, or None when the run is not a pull request."""
+    """Changed paths, or None when the CI context is not a pull request."""
     if args.base:
-        return explicit_changes(args.build_platform, args.repo_path,
-                                args.base, args.head)
+        head = args.head
+        if not head and args.build_platform != 'none':
+            head = 'HEAD'  # only a local run counts uncommitted files
+        return explicit_changes(args.repo_path, args.base, head)
     return jenkins_changes(args.repo_path, env)
 
 
@@ -249,10 +249,9 @@ def no_build_message(changed):
 
 def write_junit(path, changed):
     """Write a JUnit report with one skipped test case explaining the skip."""
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     message = no_build_message(changed)
-    details = '\n'.join(printable(path) for path in changed)
+    details = '\n'.join(printable(name) for name in changed)
     content = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<testsuite name="filter-build-and-test" tests="1" failures="0"'
