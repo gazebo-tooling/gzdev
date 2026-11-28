@@ -18,6 +18,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -260,6 +261,11 @@ class TestShippedPatterns(unittest.TestCase):
         ('.github/workflows/ci.yml', 'jenkins', 'cmake', True),
         ('.github/ci/packages.apt', 'jenkins', 'cmake', False),
         ('codecov.yml', 'jenkins', 'cmake', False),
+        # [build-platform:gh-actions]
+        ('README.md', 'gh-actions', 'bazel', True),
+        ('src/BUILD.bazel', 'gh-actions', 'cmake', True),
+        ('.github/workflows/ci.yml', 'gh-actions', 'cmake', False),
+        ('codecov.yml', 'gh-actions', 'cmake', False),
         # [build-platform:none]
         ('.github/workflows/ci.yml', 'none', 'cmake', True),
         ('.github/ci/packages.apt', 'none', 'cmake', True),
@@ -304,6 +310,20 @@ class TestChangeDetection(TempDirTest):
         origin.git('checkout', '-q', 'main')
         commits['B'] = origin.commit('B', {'src/b.cc': 'b\n'})
         return origin, commits
+
+    def make_pr_merge_clone(self, *options):
+        """Clone of a test-merge commit; actions/checkout uses --depth=1."""
+        origin, commits = self.make_origin()
+        origin.git('checkout', '-q', '-b', 'pr-merge', 'main')
+        origin.git('merge', '-q', '--no-ff', '-m', 'merge', 'feature')
+        clone = self.tmp_path('clone')
+        run_git(self.tmp, 'clone', '-q', '--branch', 'pr-merge', *options,
+                'file://' + origin.path, clone)
+        return clone, commits
+
+    def event_file(self, base_sha):
+        return self.write_file('event.json', json.dumps(
+            {'pull_request': {'base': {'sha': base_sha}}}))
 
     def test_jenkins_diffs_from_the_merge_base(self):
         origin, commits = self.make_origin()
@@ -389,6 +409,62 @@ class TestChangeDetection(TempDirTest):
         self.assertEqual(
             sorted(filter_build_and_test.changed_files(args, {})),
             ['README.md', 'src/a.cc'])
+
+    def test_gh_actions_fetches_the_base_into_a_shallow_clone(self):
+        clone, commits = self.make_pr_merge_clone('--depth=1')
+        self.assertFalse(
+            filter_build_and_test.commit_exists(clone, commits['B']))
+        env = {'GITHUB_EVENT_NAME': 'pull_request',
+               'GITHUB_EVENT_PATH': self.event_file(commits['B'])}
+        self.assertEqual(filter_build_and_test.gh_actions_changes(clone, env),
+                         ['README.md'])
+        self.assertTrue(
+            filter_build_and_test.commit_exists(clone, commits['B']))
+
+    def test_gh_actions_full_history_checkout(self):
+        clone, commits = self.make_pr_merge_clone()
+        self.assertTrue(
+            filter_build_and_test.commit_exists(clone, commits['B']))
+        env = {'GITHUB_EVENT_NAME': 'pull_request',
+               'GITHUB_EVENT_PATH': self.event_file(commits['B'])}
+        self.assertEqual(filter_build_and_test.gh_actions_changes(clone, env),
+                         ['README.md'])
+
+    def test_gh_actions_stale_base_only_adds_files(self):
+        clone, commits = self.make_pr_merge_clone('--depth=1')
+        env = {'GITHUB_EVENT_NAME': 'pull_request_target',
+               'GITHUB_EVENT_PATH': self.event_file(commits['A'])}
+        changes = filter_build_and_test.gh_actions_changes(clone, env)
+        assert changes is not None
+        self.assertEqual(sorted(changes), ['README.md', 'src/b.cc'])
+
+    def test_gh_actions_outside_a_pull_request(self):
+        self.assertIsNone(filter_build_and_test.gh_actions_changes(
+            self.tmp, {'GITHUB_EVENT_NAME': 'push'}))
+
+    def test_gh_actions_unreadable_event_is_an_error(self):
+        bad_event = self.write_file('bad.json', '{"pull_request": {}}')
+        for path in ('', self.tmp_path('missing.json'), bad_event):
+            with self.subTest(path=path):
+                env = {'GITHUB_EVENT_NAME': 'pull_request',
+                       'GITHUB_EVENT_PATH': path}
+                # self.tmp is no repository: any later git call fails too
+                with self.assertRaisesRegex(
+                        filter_build_and_test.FilterBuildAndTestError,
+                        'GITHUB_EVENT_PATH is not set'
+                        '|cannot read pull_request.base.sha'):
+                    filter_build_and_test.gh_actions_changes(self.tmp, env)
+
+    def test_gh_actions_pull_request_that_needs_no_build(self):
+        # No GITHUB_STEP_SUMMARY: the notice alone, still exit N
+        clone, commits = self.make_pr_merge_clone('--depth=1')
+        env = {'GITHUB_EVENT_NAME': 'pull_request',
+               'GITHUB_EVENT_PATH': self.event_file(commits['B'])}
+        code, _, err = run_main(['--build-platform', 'gh-actions',
+                                 '--repo-path', clone,
+                                 '--return-if-none', '99'], env)
+        self.assertEqual(code, 99)
+        self.assertIn('::notice title=CI skipped::', err)
 
     def test_none_includes_uncommitted_and_untracked_files(self):
         repo = GitRepo(self.tmp_path('repo'))
@@ -626,6 +702,29 @@ class TestDecision(TempDirTest):
         self.assertEqual(code, 1)
         self.assertIn('cannot decide: ', err)
 
+    def test_gh_actions_annotation_and_step_summary(self):
+        summary = self.write_file('summary.md', '')
+        env = {'GITHUB_STEP_SUMMARY': summary}
+        code, out, err = run_main(self.args(self.docs, '--build-platform',
+                                            'gh-actions'), env)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, '')
+        self.assertIn(
+            '\n::notice title=CI skipped::No build or tests needed', err)
+        with open(summary, encoding='utf-8') as summary_file:
+            content = summary_file.read()
+        self.assertIn('### CI skipped', content)
+        self.assertIn('- `README.md`', content)
+
+    def test_step_summary_that_cannot_be_written_returns_1(self):
+        env = {'GITHUB_STEP_SUMMARY': self.tmp_path('missing', 'summary.md')}
+        code, _, err = run_main(self.args(self.docs, '--build-platform',
+                                          'gh-actions', '--return-if-none',
+                                          '99'), env)
+        self.assertEqual(code, 1)
+        self.assertIn('cannot decide: ', err)
+        self.assertNotIn('::notice', err)
+
     def test_a_file_name_cannot_start_a_log_line(self):
         self.repo.git('checkout', '-q', '-b', 'newline', self.base)
         head = self.repo.commit('newline', {
@@ -637,6 +736,30 @@ class TestDecision(TempDirTest):
         self.assertEqual(
             [line for line in err.splitlines()
              if not line.startswith('filter-build-and-test: ')], [])
+
+    def test_ignored_file_names_are_escaped_in_every_report(self):
+        name = 'x\n::warning::injected\rBUILD.bazel'
+        escaped = 'x\\x0a::warning::injected\\x0dBUILD.bazel'
+        self.repo.git('checkout', '-q', '-b', 'newline', self.base)
+        head = self.repo.commit('newline', {name: 'x\n'})
+        summary = self.write_file('summary.md', '')
+        junit = self.tmp_path('filter_build_and_test.xml')
+        code, _, err = run_main(
+            self.args(head, '--build-platform', 'gh-actions',
+                      '--return-if-none', '99', '--junit-output', junit),
+            {'GITHUB_STEP_SUMMARY': summary})
+        self.assertEqual(code, 99)
+        self.assertEqual([line for line in err.splitlines()
+                          if not line.startswith('filter-build-and-test: ')],
+                         ['::notice title=CI skipped::No build or tests'
+                          ' needed: all 1 changed files match the ignore'
+                          ' patterns'])
+        self.assertIn('filter-build-and-test:   ' + escaped + '\n', err)
+        with open(summary, encoding='utf-8') as summary_file:
+            self.assertIn('- `%s`\n' % escaped, summary_file.read())
+        skipped = ElementTree.parse(junit).getroot().find('testcase/skipped')
+        assert skipped is not None
+        self.assertEqual(skipped.text, escaped)
 
 
 class TestArguments(unittest.TestCase):

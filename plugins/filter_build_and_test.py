@@ -17,7 +17,7 @@ Decide whether a change needs to be built and tested.
 
 Usage:
         gzdev filter-build-and-test
-                [--build-platform=(none|jenkins)]
+                [--build-platform=(none|gh-actions|jenkins)]
                 [--build-system=(cmake|bazel)]
                 [--return-if-none=N]
                 [--base=REF] [--head=REF]
@@ -33,7 +33,7 @@ Exit codes:
                 tests, no changed files, a CI run that is not a pull request,
                 or no --return-if-none
         N       the tool ran fine, the change needs neither (--return-if-none)
-        1       the tool could not decide (git, pattern file)
+        1       the tool could not decide (git, event file, pattern file)
         2       bad arguments
 
 Logs go to stderr. stdout is kept for the machine-readable result of later
@@ -44,13 +44,14 @@ without gzdev's requirements installed.
 """
 
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
 from xml.sax.saxutils import escape, quoteattr
 
-PLATFORMS = ('none', 'jenkins')
+PLATFORMS = ('none', 'gh-actions', 'jenkins')
 BUILD_SYSTEMS = ('cmake', 'bazel')
 KNOWN_SECTIONS = (('common',)
                   + tuple('build-system:' + s for s in BUILD_SYSTEMS)
@@ -58,6 +59,7 @@ KNOWN_SECTIONS = (('common',)
 DEFAULT_PATTERNS_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     'config', 'filter-build-and-test.patterns')
+GH_PR_EVENTS = ('pull_request', 'pull_request_target')
 SHA_RE = re.compile(r'[0-9a-f]{40}([0-9a-f]{24})?')
 EXIT_OK = 0
 EXIT_FAILURE = 1
@@ -184,6 +186,13 @@ def merge_base(repo_path, first, second):
     return base
 
 
+def commit_exists(repo_path, sha):
+    result = subprocess.run(
+        ['git', '-C', repo_path, 'cat-file', '-e', sha + '^{commit}'],
+        capture_output=True)
+    return result.returncode == 0
+
+
 def check_sha(value, origin):
     if not isinstance(value, str) or not SHA_RE.fullmatch(value):
         raise FilterBuildAndTestError('%s is not a commit SHA: %r'
@@ -220,6 +229,34 @@ def jenkins_changes(repo_path, env):
     return diff_paths(repo_path, base, commit)
 
 
+def read_event_base_sha(event_path):
+    if not event_path:
+        raise FilterBuildAndTestError('GITHUB_EVENT_PATH is not set')
+    try:
+        with open(event_path, encoding='utf-8') as event_file:
+            sha = json.load(event_file)['pull_request']['base']['sha']
+    except (OSError, ValueError, KeyError, TypeError) as ex:
+        raise FilterBuildAndTestError(
+            'cannot read pull_request.base.sha from %s: %r' % (event_path, ex))
+    return check_sha(sha, 'pull_request.base.sha')
+
+
+def gh_actions_changes(repo_path, env):
+    """Changes of a GitHub pull request, or None outside a pull request.
+
+    HEAD must be the test-merge commit (base + PR). On pull_request that is
+    what actions/checkout fetches, alone, so fetch the base commit alone and
+    compare the two trees; no history is needed. On pull_request_target it
+    checks out the base branch: no changes, so the build runs.
+    """
+    if env.get('GITHUB_EVENT_NAME', '') not in GH_PR_EVENTS:
+        return None
+    base = read_event_base_sha(env.get('GITHUB_EVENT_PATH', ''))
+    if not commit_exists(repo_path, base):
+        git(repo_path, 'fetch', '--no-tags', '--depth=1', 'origin', base)
+    return diff_paths(repo_path, base, 'HEAD')
+
+
 def changed_files(args, env):
     """Changed paths, or None when the CI context is not a pull request."""
     if args.base:
@@ -227,7 +264,9 @@ def changed_files(args, env):
         if not head and args.build_platform != 'none':
             head = 'HEAD'  # only a local run counts uncommitted files
         return explicit_changes(args.repo_path, args.base, head)
-    return jenkins_changes(args.repo_path, env)
+    if args.build_platform == 'jenkins':
+        return jenkins_changes(args.repo_path, env)
+    return gh_actions_changes(args.repo_path, env)
 
 
 # --- reporting -------------------------------------------------------------
@@ -267,6 +306,22 @@ def write_junit(path, changed):
         junit_file.write(content)
 
 
+def report_gh_actions(changed, env):
+    """Add a section to the job summary and annotate the run."""
+    message = no_build_message(changed)
+    summary_path = env.get('GITHUB_STEP_SUMMARY', '')
+    if summary_path:
+        lines = ['### CI skipped', '', message + ':', '']
+        lines += ['- `%s`' % printable(path) for path in changed]
+        with open(summary_path, 'a', encoding='utf-8',
+                  errors='backslashreplace') as summary_file:
+            summary_file.write('\n'.join(lines) + '\n')
+    # Last: a summary that cannot be written leaves no "CI skipped" notice on
+    # a run that builds. Workflow commands must start at the beginning of the
+    # line
+    print('::notice title=CI skipped::' + message, file=sys.stderr)
+
+
 def log_paths(title, paths):
     log(title)
     for path in paths[:MAX_LISTED_FILES]:
@@ -297,6 +352,8 @@ def decide(args, env, patterns_file):
     log_paths(no_build_message(changed) + ':', changed)
     if args.junit_output:
         write_junit(args.junit_output, changed)
+    if args.build_platform == 'gh-actions':
+        report_gh_actions(changed, env)
     if args.return_if_none is None:
         return EXIT_OK
     return args.return_if_none
