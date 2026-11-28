@@ -311,13 +311,13 @@ class TestChangeDetection(TempDirTest):
         commits['B'] = origin.commit('B', {'src/b.cc': 'b\n'})
         return origin, commits
 
-    def make_pr_merge_clone(self):
-        """Shallow clone of a test-merge commit, as actions/checkout does."""
+    def make_pr_merge_clone(self, *options):
+        """Clone of a test-merge commit; actions/checkout uses --depth=1."""
         origin, commits = self.make_origin()
         origin.git('checkout', '-q', '-b', 'pr-merge', 'main')
         origin.git('merge', '-q', '--no-ff', '-m', 'merge', 'feature')
         clone = self.tmp_path('clone')
-        run_git(self.tmp, 'clone', '-q', '--depth=1', '--branch', 'pr-merge',
+        run_git(self.tmp, 'clone', '-q', '--branch', 'pr-merge', *options,
                 'file://' + origin.path, clone)
         return clone, commits
 
@@ -411,7 +411,7 @@ class TestChangeDetection(TempDirTest):
             ['README.md', 'src/a.cc'])
 
     def test_gh_actions_fetches_the_base_into_a_shallow_clone(self):
-        clone, commits = self.make_pr_merge_clone()
+        clone, commits = self.make_pr_merge_clone('--depth=1')
         self.assertFalse(
             filter_build_and_test.commit_exists(clone, commits['B']))
         env = {'GITHUB_EVENT_NAME': 'pull_request',
@@ -422,12 +422,7 @@ class TestChangeDetection(TempDirTest):
             filter_build_and_test.commit_exists(clone, commits['B']))
 
     def test_gh_actions_full_history_checkout(self):
-        origin, commits = self.make_origin()
-        origin.git('checkout', '-q', '-b', 'pr-merge', 'main')
-        origin.git('merge', '-q', '--no-ff', '-m', 'merge', 'feature')
-        clone = self.tmp_path('clone')
-        run_git(self.tmp, 'clone', '-q', '--branch', 'pr-merge',
-                origin.path, clone)
+        clone, commits = self.make_pr_merge_clone()
         self.assertTrue(
             filter_build_and_test.commit_exists(clone, commits['B']))
         env = {'GITHUB_EVENT_NAME': 'pull_request',
@@ -436,7 +431,7 @@ class TestChangeDetection(TempDirTest):
                          ['README.md'])
 
     def test_gh_actions_stale_base_only_adds_files(self):
-        clone, commits = self.make_pr_merge_clone()
+        clone, commits = self.make_pr_merge_clone('--depth=1')
         env = {'GITHUB_EVENT_NAME': 'pull_request_target',
                'GITHUB_EVENT_PATH': self.event_file(commits['A'])}
         changes = filter_build_and_test.gh_actions_changes(clone, env)
@@ -453,9 +448,23 @@ class TestChangeDetection(TempDirTest):
             with self.subTest(path=path):
                 env = {'GITHUB_EVENT_NAME': 'pull_request',
                        'GITHUB_EVENT_PATH': path}
-                with self.assertRaises(
-                        filter_build_and_test.FilterBuildAndTestError):
+                # self.tmp is no repository: any later git call fails too
+                with self.assertRaisesRegex(
+                        filter_build_and_test.FilterBuildAndTestError,
+                        'GITHUB_EVENT_PATH is not set'
+                        '|cannot read pull_request.base.sha'):
                     filter_build_and_test.gh_actions_changes(self.tmp, env)
+
+    def test_gh_actions_pull_request_that_needs_no_build(self):
+        # No GITHUB_STEP_SUMMARY: the notice alone, still exit N
+        clone, commits = self.make_pr_merge_clone('--depth=1')
+        env = {'GITHUB_EVENT_NAME': 'pull_request',
+               'GITHUB_EVENT_PATH': self.event_file(commits['B'])}
+        code, _, err = run_main(['--build-platform', 'gh-actions',
+                                 '--repo-path', clone,
+                                 '--return-if-none', '99'], env)
+        self.assertEqual(code, 99)
+        self.assertIn('::notice title=CI skipped::', err)
 
     def test_none_includes_uncommitted_and_untracked_files(self):
         repo = GitRepo(self.tmp_path('repo'))
@@ -706,6 +715,15 @@ class TestDecision(TempDirTest):
             content = summary_file.read()
         self.assertIn('### CI skipped', content)
         self.assertIn('- `README.md`', content)
+
+    def test_step_summary_that_cannot_be_written_returns_1(self):
+        env = {'GITHUB_STEP_SUMMARY': self.tmp_path('missing', 'summary.md')}
+        code, _, err = run_main(self.args(self.docs, '--build-platform',
+                                          'gh-actions', '--return-if-none',
+                                          '99'), env)
+        self.assertEqual(code, 1)
+        self.assertIn('cannot decide: ', err)
+        self.assertNotIn('::notice', err)
 
     def test_a_file_name_cannot_start_a_log_line(self):
         self.repo.git('checkout', '-q', '-b', 'newline', self.base)

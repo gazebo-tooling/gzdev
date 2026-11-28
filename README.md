@@ -64,8 +64,11 @@ gzdev filter-build-and-test [--build-platform=(none|gh-actions|jenkins)]
 * `--build-platform` (default `none`): where the command runs. It selects how
   the changed files are found and which patterns apply. `jenkins` reads the
   `ghprb*` variables of a pull request build and `gh-actions` reads the pull
-  request event; outside a pull request both ask for a full build. `none` needs
-  `--base`.
+  request event; outside a pull request both ask for a full build. `gh-actions`
+  compares the base commit of the event, fetched from `origin` when the clone
+  lacks it, with `HEAD`, which must be the test-merge commit that
+  actions/checkout checks out on `pull_request`. When no build is needed it
+  also adds a notice and a job summary. `none` needs `--base`.
 * `--build-system` (default `cmake`): selects the patterns of that build system.
 * `--return-if-none=N`: exit code (3 to 125) when no build or tests are needed.
 * `--base`, `--head`: compare `--head` (default `HEAD`) with its merge base
@@ -79,8 +82,8 @@ gzdev filter-build-and-test [--build-platform=(none|gh-actions|jenkins)]
 Exit codes: `0` the command ran and found a file that needs a build and tests,
 no changed files, a CI run that is not a pull request, or no
 `--return-if-none`; `N` the change needs neither; `1` the command could not
-decide; `2` invalid arguments. Logs go to stderr; stdout is kept for the
-results of later versions.
+decide; `2` invalid arguments. CI must skip the build only on `N`. Logs go to
+stderr; stdout is kept for the results of later versions.
 
 The header of the pattern file describes its format.
 

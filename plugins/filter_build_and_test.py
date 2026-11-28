@@ -244,8 +244,10 @@ def read_event_base_sha(event_path):
 def gh_actions_changes(repo_path, env):
     """Changes of a GitHub pull request, or None outside a pull request.
 
-    actions/checkout fetches only the test-merge commit (base + PR), so fetch
-    the base commit alone and compare the two trees; no history is needed.
+    HEAD must be the test-merge commit (base + PR). On pull_request that is
+    what actions/checkout fetches, alone, so fetch the base commit alone and
+    compare the two trees; no history is needed. On pull_request_target it
+    checks out the base branch: no changes, so the build runs.
     """
     if env.get('GITHUB_EVENT_NAME', '') not in GH_PR_EVENTS:
         return None
@@ -305,18 +307,19 @@ def write_junit(path, changed):
 
 
 def report_gh_actions(changed, env):
-    """Annotate the run and add a section to the job summary."""
-    # Workflow commands must start at the beginning of the line
-    print('::notice title=CI skipped::' + no_build_message(changed),
-          file=sys.stderr)
+    """Add a section to the job summary and annotate the run."""
+    message = no_build_message(changed)
     summary_path = env.get('GITHUB_STEP_SUMMARY', '')
-    if not summary_path:
-        return
-    lines = ['### CI skipped', '', no_build_message(changed) + ':', '']
-    lines += ['- `%s`' % printable(path) for path in changed]
-    with open(summary_path, 'a', encoding='utf-8',
-              errors='backslashreplace') as summary_file:
-        summary_file.write('\n'.join(lines) + '\n')
+    if summary_path:
+        lines = ['### CI skipped', '', message + ':', '']
+        lines += ['- `%s`' % printable(path) for path in changed]
+        with open(summary_path, 'a', encoding='utf-8',
+                  errors='backslashreplace') as summary_file:
+            summary_file.write('\n'.join(lines) + '\n')
+    # Last: a summary that cannot be written leaves no "CI skipped" notice on
+    # a run that builds. Workflow commands must start at the beginning of the
+    # line
+    print('::notice title=CI skipped::' + message, file=sys.stderr)
 
 
 def log_paths(title, paths):
