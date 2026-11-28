@@ -71,18 +71,24 @@ class FilterBuildAndTestError(Exception):
 
 def compile_pattern(text, where):
     try:
-        return re.compile(text)
+        pattern = re.compile(text)
     except re.error as ex:
         raise FilterBuildAndTestError('%s: invalid regular expression %r: %s'
                                       % (where, text, ex))
+    # A pattern that matches an empty string, such as one with a stray '|',
+    # matches almost every path
+    if pattern.search(''):
+        raise FilterBuildAndTestError('%s: %r matches an empty string'
+                                      % (where, text))
+    return pattern
 
 
 def load_patterns(path):
     """Return {section name: [compiled patterns]} read from a pattern file."""
     try:
-        with open(path, encoding='utf-8') as patterns_file:
+        with open(path, encoding='utf-8-sig') as patterns_file:
             lines = patterns_file.read().splitlines()
-    except OSError as ex:
+    except (OSError, UnicodeDecodeError) as ex:
         raise FilterBuildAndTestError('cannot read %s: %s' % (path, ex))
     sections = {}
     current = None
