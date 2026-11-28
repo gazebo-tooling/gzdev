@@ -41,22 +41,21 @@ GIT_ENV = {
     'GIT_AUTHOR_EMAIL': 'filter-build-and-test@example.com',
     'GIT_COMMITTER_NAME': 'filter-build-and-test',
     'GIT_COMMITTER_EMAIL': 'filter-build-and-test@example.com',
+    # GIT_CONFIG_GLOBAL does not cover the default core.excludesFile
+    'XDG_CONFIG_HOME': os.devnull,
 }
-_saved_env = {}
 
 
 def setUpModule():
-    for key, value in GIT_ENV.items():
-        _saved_env[key] = os.environ.get(key)
-        os.environ[key] = value
-
-
-def tearDownModule():
-    for key, value in _saved_env.items():
-        if value is None:
-            os.environ.pop(key, None)
-        else:
-            os.environ[key] = value
+    patcher = mock.patch.dict(os.environ, GIT_ENV)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+    # A git hook exports GIT_DIR, GIT_INDEX_FILE...: with them every test
+    # repository would be the repository that runs the hook
+    local_vars = subprocess.run(['git', 'rev-parse', '--local-env-vars'],
+                                capture_output=True, check=True, text=True)
+    for key in local_vars.stdout.split():
+        os.environ.pop(key, None)
 
 
 def run_git(cwd, *args):
@@ -175,10 +174,40 @@ class TestPatternFile(TempDirTest):
             filter_build_and_test.load_patterns(path)
 
     def test_invalid_regular_expression_is_an_error(self):
-        path = self.write_file('p', '[common]\n(unclosed\n')
+        # a{4294967296} raises OverflowError, not re.error
+        for text in ('(unclosed', 'a{4294967296}'):
+            with self.subTest(pattern=text):
+                path = self.write_file('p', '[common]\n%s\n' % text)
+                with self.assertRaisesRegex(
+                        filter_build_and_test.FilterBuildAndTestError,
+                        'p:2: invalid regular expression'):
+                    filter_build_and_test.load_patterns(path)
+
+    def test_pattern_that_matches_an_empty_string_is_an_error(self):
+        # re.search finds an empty match in every path: one stray '|' would
+        # skip the build of every change
+        for text in ('^docker/|', '.*', 'x?', '()'):
+            with self.subTest(pattern=text):
+                path = self.write_file('p', '[common]\n%s\n' % text)
+                with self.assertRaisesRegex(
+                        filter_build_and_test.FilterBuildAndTestError,
+                        'p:2: .* matches an empty string'):
+                    filter_build_and_test.load_patterns(path)
+
+    def test_byte_order_mark_is_ignored(self):
+        path = self.tmp_path('p')
+        with open(path, 'w', encoding='utf-8-sig') as bom_file:
+            bom_file.write('[common]\n^README\\.md$\n')
+        sections = filter_build_and_test.load_patterns(path)
+        self.assertEqual([p.pattern for p in sections['common']],
+                         ['^README\\.md$'])
+
+    def test_file_that_is_not_utf8_is_an_error(self):
+        path = self.tmp_path('p')
+        with open(path, 'wb') as latin1_file:
+            latin1_file.write('[common]\n^Ñandú\\.md$\n'.encode('latin-1'))
         with self.assertRaisesRegex(
-                filter_build_and_test.FilterBuildAndTestError,
-                'p:2: invalid regular expression'):
+                filter_build_and_test.FilterBuildAndTestError, 'cannot read'):
             filter_build_and_test.load_patterns(path)
 
     def test_missing_file_is_an_error(self):
@@ -242,11 +271,6 @@ class TestShippedPatterns(unittest.TestCase):
         ('test/README.md', 'none', 'cmake', False),
         ('LICENSE.txt', 'none', 'cmake', False),
     ]
-
-    def test_shipped_file_loads(self):
-        sections = filter_build_and_test.load_patterns(
-            filter_build_and_test.DEFAULT_PATTERNS_FILE)
-        self.assertIn('common', sections)
 
     def test_cases(self):
         sections = filter_build_and_test.load_patterns(
@@ -370,6 +394,29 @@ class TestChangeDetection(TempDirTest):
             sorted(filter_build_and_test.explicit_changes(
                 'none', os.path.join(repo.path, 'docs'), 'main', None)),
             ['docs/README.md', 'src/a.cc', 'src/new.cc'])
+
+    def test_a_submodule_bump_counts_even_if_git_config_hides_it(self):
+        # ignore = all keeps git status quiet, but the bump changes the code
+        for setting in ('.gitmodules', 'diff.ignoreSubmodules'):
+            with self.subTest(setting=setting):
+                repo = GitRepo(self.tmp_path(setting))
+                if setting == '.gitmodules':
+                    repo.write('.gitmodules', '[submodule "lib"]\n'
+                               '\tpath = lib\n\turl = ./lib\n\tignore = all\n')
+                else:
+                    repo.git('config', 'diff.ignoreSubmodules', 'all')
+                first = repo.commit('A', {'README.md': 'a\n'})
+                # A gitlink and an empty directory: no submodule clone needed
+                os.makedirs(os.path.join(repo.path, 'lib'))
+                repo.git('update-index', '--add', '--cacheinfo',
+                         '160000,%s,lib' % first)
+                base = repo.commit('B', {})
+                repo.git('update-index', '--cacheinfo', '160000,%s,lib' % base)
+                head = repo.commit('C', {'README.md': 'c\n'})
+                self.assertEqual(
+                    sorted(filter_build_and_test.diff_paths(repo.path, base,
+                                                            head)),
+                    ['README.md', 'lib'])
 
     def test_a_shallow_clone_without_the_merge_base_says_so(self):
         origin = GitRepo(self.tmp_path('origin'))
@@ -596,7 +643,9 @@ class TestGzdevEntryPoint(TempDirTest):
     def test_unknown_command_exits_1(self):
         result = subprocess.run([sys.executable, GZDEV, 'no-such-command'],
                                 capture_output=True)
-        self.assertEqual(result.returncode, 1)
+        # A traceback exits 1 too
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b'is not a valid gzdev plugin', result.stderr)
 
 
 if __name__ == '__main__':
