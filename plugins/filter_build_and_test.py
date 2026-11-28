@@ -73,7 +73,8 @@ class FilterBuildAndTestError(Exception):
 def compile_pattern(text, where):
     try:
         pattern = re.compile(text)
-    except re.error as ex:
+    except (re.error, OverflowError) as ex:
+        # OverflowError: a repeat count such as a{4294967296}
         raise FilterBuildAndTestError('%s: invalid regular expression %r: %s'
                                       % (where, text, ex))
     # A pattern that matches an empty string, such as one with a stray '|',
@@ -120,10 +121,8 @@ def active_sections(build_platform, build_system):
 
 
 def active_patterns(sections, build_platform, build_system):
-    patterns = []
-    for name in active_sections(build_platform, build_system):
-        patterns.extend(sections.get(name, []))
-    return patterns
+    return [pattern for name in active_sections(build_platform, build_system)
+            for pattern in sections.get(name, [])]
 
 
 def is_ignorable(path, patterns):
