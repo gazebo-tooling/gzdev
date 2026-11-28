@@ -347,6 +347,49 @@ class TestChangeDetection(TempDirTest):
                 'not a commit SHA'):
             filter_build_and_test.jenkins_changes(self.tmp, env)
 
+    def test_jenkins_pull_request_that_needs_no_build(self):
+        origin, commits = self.make_origin()
+        clone = self.tmp_path('clone')
+        run_git(self.tmp, 'clone', '-q', origin.path, clone)
+        junit = self.tmp_path('build', 'test_results', 'filter.xml')
+        env = {'ghprbTargetBranch': 'main', 'ghprbActualCommit': commits['C']}
+        code, _, _ = run_main(['--build-platform', 'jenkins',
+                               '--repo-path', clone, '--return-if-none', '99',
+                               '--junit-output', junit], env)
+        self.assertEqual(code, 99)
+        self.assertTrue(os.path.exists(junit))
+
+    def test_jenkins_from_a_subdirectory_lists_paths_from_the_top(self):
+        # jenkins_changes() runs git in --repo-path: with diff.relative the
+        # pull request would look like a change of README.md only
+        origin = GitRepo(self.tmp_path('origin'))
+        origin.commit('A', {'docs/index.md': 'a\n', 'src/a.cc': 'a\n'})
+        origin.git('checkout', '-q', '-b', 'feature')
+        head = origin.commit('C', {'docs/README.md': 'c\n', 'src/a.cc': 'c\n'})
+        clone = self.tmp_path('clone')
+        run_git(self.tmp, 'clone', '-q', origin.path, clone)
+        run_git(clone, 'config', 'diff.relative', 'true')
+        env = {'ghprbTargetBranch': 'main', 'ghprbActualCommit': head}
+        self.assertEqual(
+            sorted(filter_build_and_test.jenkins_changes(
+                os.path.join(clone, 'docs'), env)),
+            ['docs/README.md', 'src/a.cc'])
+
+    def test_ci_platform_with_base_compares_the_committed_head(self):
+        # On CI only the commits count, not files a build step left behind
+        repo = GitRepo(self.tmp_path('repo'))
+        repo.commit('A', {'README.md': 'a\n', 'src/a.cc': 'a\n'})
+        repo.git('checkout', '-q', '-b', 'feature')
+        repo.commit('B', {'src/a.cc': 'b\n'})
+        repo.commit('C', {'README.md': 'c\n'})
+        repo.write('build/generated.cc', 'untracked\n')
+        args = filter_build_and_test.parse_args(
+            ['--build-platform', 'jenkins', '--base', 'main',
+             '--repo-path', repo.path])
+        self.assertEqual(
+            sorted(filter_build_and_test.changed_files(args, {})),
+            ['README.md', 'src/a.cc'])
+
     def test_none_includes_uncommitted_and_untracked_files(self):
         repo = GitRepo(self.tmp_path('repo'))
         repo.commit('A', {'README.md': 'a\n', 'src/a.cc': 'a\n'})
@@ -574,6 +617,14 @@ class TestDecision(TempDirTest):
                               'filter_build_and_test.xml')
         run_main(self.args(self.code, '--junit-output', junit))
         self.assertFalse(os.path.exists(junit))
+
+    def test_junit_report_that_cannot_be_written_returns_1(self):
+        junit = self.tmp_path('a_directory')
+        os.makedirs(junit)
+        code, _, err = run_main(self.args(self.docs, '--junit-output', junit,
+                                          '--return-if-none', '99'))
+        self.assertEqual(code, 1)
+        self.assertIn('cannot decide: ', err)
 
     def test_a_file_name_cannot_start_a_log_line(self):
         self.repo.git('checkout', '-q', '-b', 'newline', self.base)

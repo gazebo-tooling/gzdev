@@ -30,7 +30,8 @@ patterns in plugins/config/filter-build-and-test.patterns.
 
 Exit codes:
         0       the tool ran fine and found a file that needs a build and
-                tests, no changed files, or no --return-if-none
+                tests, no changed files, a CI run that is not a pull request,
+                or no --return-if-none
         N       the tool ran fine, the change needs neither (--return-if-none)
         1       the tool could not decide (git, pattern file)
         2       bad arguments
@@ -360,7 +361,8 @@ def main(argv=None, env=None, patterns_file=DEFAULT_PATTERNS_FILE):
         ', '.join(active_sections(args.build_platform, args.build_system))))
     try:
         return decide(args, env, patterns_file)
-    except FilterBuildAndTestError as ex:
+    except (FilterBuildAndTestError, OSError) as ex:
+        # OSError: a report that cannot be written
         log('cannot decide: %s' % ex)
         return EXIT_FAILURE
 

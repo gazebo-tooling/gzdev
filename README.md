@@ -76,9 +76,10 @@ gzdev filter-build-and-test [--build-platform=(none|jenkins)]
   there with one skipped test case.
 
 Exit codes: `0` the command ran and found a file that needs a build and tests,
-no changed files, or no `--return-if-none`; `N` the change needs neither; `1`
-the command could not decide; `2` invalid arguments. Logs go to stderr; stdout
-is kept for the results of later versions.
+no changed files, a CI run that is not a pull request, or no
+`--return-if-none`; `N` the change needs neither; `1` the command could not
+decide; `2` invalid arguments. Logs go to stderr; stdout is kept for the
+results of later versions.
 
 The header of the pattern file describes its format.
 
