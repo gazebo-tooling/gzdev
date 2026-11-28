@@ -28,7 +28,8 @@ a change needs neither a build nor tests when every file it touches matches the
 patterns in plugins/config/filter-build-and-test.patterns.
 
 Exit codes:
-        0       the tool ran fine, the change needs a build and tests
+        0       the tool ran fine and found a file that needs a build and
+                tests, no changed files, or no --return-if-none
         N       the tool ran fine, the change needs neither (--return-if-none)
         1       the tool could not decide (git, pattern file)
         2       bad arguments
@@ -71,18 +72,25 @@ class FilterBuildAndTestError(Exception):
 
 def compile_pattern(text, where):
     try:
-        return re.compile(text)
-    except re.error as ex:
+        pattern = re.compile(text)
+    except (re.error, OverflowError) as ex:
+        # OverflowError: a repeat count such as a{4294967296}
         raise FilterBuildAndTestError('%s: invalid regular expression %r: %s'
                                       % (where, text, ex))
+    # A pattern that matches an empty string, such as one with a stray '|',
+    # matches almost every path
+    if pattern.search(''):
+        raise FilterBuildAndTestError('%s: %r matches an empty string'
+                                      % (where, text))
+    return pattern
 
 
 def load_patterns(path):
     """Return {section name: [compiled patterns]} read from a pattern file."""
     try:
-        with open(path, encoding='utf-8') as patterns_file:
+        with open(path, encoding='utf-8-sig') as patterns_file:
             lines = patterns_file.read().splitlines()
-    except OSError as ex:
+    except (OSError, UnicodeDecodeError) as ex:
         raise FilterBuildAndTestError('cannot read %s: %s' % (path, ex))
     sections = {}
     current = None
@@ -113,10 +121,8 @@ def active_sections(build_platform, build_system):
 
 
 def active_patterns(sections, build_platform, build_system):
-    patterns = []
-    for name in active_sections(build_platform, build_system):
-        patterns.extend(sections.get(name, []))
-    return patterns
+    return [pattern for name in active_sections(build_platform, build_system)
+            for pattern in sections.get(name, [])]
 
 
 def is_ignorable(path, patterns):
@@ -148,8 +154,12 @@ def split_nul(output):
 
 def diff_paths(repo_path, *revisions):
     """Paths changed between revisions; one revision means the working tree."""
-    return split_nul(git(repo_path, 'diff', '--name-only', '--no-renames',
-                         '-z', *revisions))
+    # Paths from the top even with diff.relative, submodule bumps even when
+    # the config ignores them, and '--' so a revision named like a file is not
+    # ambiguous
+    return split_nul(git(repo_path, '-c', 'diff.relative=false', 'diff',
+                         '--name-only', '--no-renames',
+                         '--ignore-submodules=none', '-z', *revisions, '--'))
 
 
 def merge_base(repo_path, first, second):
@@ -158,7 +168,8 @@ def merge_base(repo_path, first, second):
     except FilterBuildAndTestError as ex:
         reason = str(ex)
         # merge-base fails without a message when the commits share no
-        # history, which is what a clone too shallow to reach it looks like
+        # history, which is what a clone too shallow to reach it looks like.
+        # Any failure in a shallow clone gets the hint, after git's message.
         shallow = git(repo_path, 'rev-parse', '--is-shallow-repository')
         if shallow.strip() == 'true':
             reason += '; the clone is shallow, fetch more history'
@@ -174,7 +185,8 @@ def working_tree_changes(repo_path, base):
     paths = diff_paths(repo_path, merge_base(repo_path, base, 'HEAD'))
     untracked = split_nul(git(repo_path, 'ls-files', '--others',
                               '--exclude-standard', '-z'))
-    return paths + [path for path in untracked if path not in paths]
+    # git rm --cached lists a path both as deleted and as untracked
+    return list(dict.fromkeys(paths + untracked))
 
 
 def explicit_changes(repo_path, base, head):
