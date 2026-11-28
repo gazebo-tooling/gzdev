@@ -49,7 +49,7 @@ tests? CI uses it to end pull request jobs early, before building, when every
 changed file matches the ignore patterns in
 [`plugins/config/filter-build-and-test.patterns`](plugins/config/filter-build-and-test.patterns).
 
-It needs only `git` and Python 3.8 or newer: gzdev's `requirements.txt` does not
+It needs only `git` and Python 3.10 or newer: gzdev's `requirements.txt` does not
 have to be installed.
 
 ```
@@ -76,17 +76,13 @@ gzdev filter-build-and-test [--build-platform=(none|gh-actions|jenkins)]
 * `--junit-output`: when no build or tests are needed, write a JUnit report
   there with one skipped test case.
 
-Exit codes: `0` the command ran and the change needs a build and tests, `N`
-the change needs neither, `1` the command could not decide, `2` invalid
-arguments. Logs go to stderr; stdout is kept for the results of later
-versions.
+Exit codes: `0` the command ran and found a file that needs a build and tests,
+no changed files, a CI run that is not a pull request, or no
+`--return-if-none`; `N` the change needs neither; `1` the command could not
+decide; `2` invalid arguments. Logs go to stderr; stdout is kept for the
+results of later versions.
 
-In the pattern file, a line starting with `[` opens a section and must be
-exactly `[name]`, with a name the command knows. Every other line that is not
-empty and does not start with `#` is a Python regular expression,
-searched in each changed path relative to the repository root. `[common]`
-always applies, plus `[build-system:<system>]` and
-`[build-platform:<platform>]`.
+The header of the pattern file describes its format.
 
 ### Example
 

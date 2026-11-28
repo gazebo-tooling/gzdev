@@ -29,7 +29,9 @@ a change needs neither a build nor tests when every file it touches matches the
 patterns in plugins/config/filter-build-and-test.patterns.
 
 Exit codes:
-        0       the tool ran fine, the change needs a build and tests
+        0       the tool ran fine and found a file that needs a build and
+                tests, no changed files, a CI run that is not a pull request,
+                or no --return-if-none
         N       the tool ran fine, the change needs neither (--return-if-none)
         1       the tool could not decide (git, event file, pattern file)
         2       bad arguments
@@ -76,18 +78,25 @@ class FilterBuildAndTestError(Exception):
 
 def compile_pattern(text, where):
     try:
-        return re.compile(text)
-    except re.error as ex:
+        pattern = re.compile(text)
+    except (re.error, OverflowError) as ex:
+        # OverflowError: a repeat count such as a{4294967296}
         raise FilterBuildAndTestError('%s: invalid regular expression %r: %s'
                                       % (where, text, ex))
+    # A pattern that matches an empty string, such as one with a stray '|',
+    # matches almost every path
+    if pattern.search(''):
+        raise FilterBuildAndTestError('%s: %r matches an empty string'
+                                      % (where, text))
+    return pattern
 
 
 def load_patterns(path):
     """Return {section name: [compiled patterns]} read from a pattern file."""
     try:
-        with open(path, encoding='utf-8') as patterns_file:
+        with open(path, encoding='utf-8-sig') as patterns_file:
             lines = patterns_file.read().splitlines()
-    except OSError as ex:
+    except (OSError, UnicodeDecodeError) as ex:
         raise FilterBuildAndTestError('cannot read %s: %s' % (path, ex))
     sections = {}
     current = None
@@ -118,10 +127,8 @@ def active_sections(build_platform, build_system):
 
 
 def active_patterns(sections, build_platform, build_system):
-    patterns = []
-    for name in active_sections(build_platform, build_system):
-        patterns.extend(sections.get(name, []))
-    return patterns
+    return [pattern for name in active_sections(build_platform, build_system)
+            for pattern in sections.get(name, [])]
 
 
 def is_ignorable(path, patterns):
@@ -153,8 +160,12 @@ def split_nul(output):
 
 def diff_paths(repo_path, *revisions):
     """Paths changed between revisions; one revision means the working tree."""
-    return split_nul(git(repo_path, 'diff', '--name-only', '--no-renames',
-                         '-z', *revisions))
+    # Paths from the top even with diff.relative, submodule bumps even when
+    # the config ignores them, and '--' so a revision named like a file is not
+    # ambiguous
+    return split_nul(git(repo_path, '-c', 'diff.relative=false', 'diff',
+                         '--name-only', '--no-renames',
+                         '--ignore-submodules=none', '-z', *revisions, '--'))
 
 
 def merge_base(repo_path, first, second):
@@ -163,7 +174,8 @@ def merge_base(repo_path, first, second):
     except FilterBuildAndTestError as ex:
         reason = str(ex)
         # merge-base fails without a message when the commits share no
-        # history, which is what a clone too shallow to reach it looks like
+        # history, which is what a clone too shallow to reach it looks like.
+        # Any failure in a shallow clone gets the hint, after git's message.
         shallow = git(repo_path, 'rev-parse', '--is-shallow-repository')
         if shallow.strip() == 'true':
             reason += '; the clone is shallow, fetch more history'
@@ -193,18 +205,17 @@ def working_tree_changes(repo_path, base):
     paths = diff_paths(repo_path, merge_base(repo_path, base, 'HEAD'))
     untracked = split_nul(git(repo_path, 'ls-files', '--others',
                               '--exclude-standard', '-z'))
-    return paths + [path for path in untracked if path not in paths]
+    # git rm --cached lists a path both as deleted and as untracked
+    return list(dict.fromkeys(paths + untracked))
 
 
-def explicit_changes(platform, repo_path, base, head):
+def explicit_changes(repo_path, base, head):
     # From a subdirectory, ls-files --others (and diff with diff.relative)
     # would list paths relative to it and miss the files outside it
     top = git(repo_path, 'rev-parse', '--show-toplevel').rstrip('\n')
     if head:
         return diff_paths(top, merge_base(top, base, head), head)
-    if platform == 'none':
-        return working_tree_changes(top, base)
-    return diff_paths(top, merge_base(top, base, 'HEAD'), 'HEAD')
+    return working_tree_changes(top, base)
 
 
 def jenkins_changes(repo_path, env):
@@ -245,10 +256,12 @@ def gh_actions_changes(repo_path, env):
 
 
 def changed_files(args, env):
-    """Return the changed paths, or None when the run is not a pull request."""
+    """Changed paths, or None when the CI context is not a pull request."""
     if args.base:
-        return explicit_changes(args.build_platform, args.repo_path,
-                                args.base, args.head)
+        head = args.head
+        if not head and args.build_platform != 'none':
+            head = 'HEAD'  # only a local run counts uncommitted files
+        return explicit_changes(args.repo_path, args.base, head)
     if args.build_platform == 'jenkins':
         return jenkins_changes(args.repo_path, env)
     return gh_actions_changes(args.repo_path, env)
@@ -274,10 +287,9 @@ def no_build_message(changed):
 
 def write_junit(path, changed):
     """Write a JUnit report with one skipped test case explaining the skip."""
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     message = no_build_message(changed)
-    details = '\n'.join(printable(path) for path in changed)
+    details = '\n'.join(printable(name) for name in changed)
     content = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<testsuite name="filter-build-and-test" tests="1" failures="0"'
@@ -403,7 +415,8 @@ def main(argv=None, env=None, patterns_file=DEFAULT_PATTERNS_FILE):
         ', '.join(active_sections(args.build_platform, args.build_system))))
     try:
         return decide(args, env, patterns_file)
-    except FilterBuildAndTestError as ex:
+    except (FilterBuildAndTestError, OSError) as ex:
+        # OSError: a report that cannot be written
         log('cannot decide: %s' % ex)
         return EXIT_FAILURE
 
